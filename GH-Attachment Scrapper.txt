@@ -1,0 +1,242 @@
+# Disclaimer
+This is a redacted and generalized version of a larger automation tool. 
+All system endpoints, identifiers, authentication values, and internal mappings have been intentionally replaced with dummy placeholders to protect private infrastructure. The code here is for demonstration only.
+
+
+import requests
+import os
+import base64
+import re
+import sys
+import time
+import tkinter as tk
+import tkinter.filedialog as fd
+from tkinter import ttk
+
+API_BASE_URL = os.getenv("API_BASE_URL", "https://api.example.com")
+INSTANCE_ID = os.getenv("INSTANCE_ID", "instance-id")
+AUTH_TOKEN = os.getenv("AUTH_TOKEN", "")
+
+PARENT_TABLE_ID = os.getenv("PARENT_TABLE_ID", "")
+CHILD_TABLE_ID = os.getenv("CHILD_TABLE_ID", "")
+
+SITE_FIELD_ID_PARENT = #
+RECORD_ID_FIELD_ID = #
+SITE_FIELD_ID_CHILD = 2#
+SUBMISSION_TYPE_FIELD_ID = 1#
+
+BASE_FOLDER = None
+
+ATTACHMENT_FIELD_IDS = [
+    #,#,#,#,#,#,#,#,#,#,#,#,#
+]
+
+headers = {
+    "X-Instance-Id": INSTANCE_ID,
+    "X-Auth-Token": AUTH_TOKEN,
+    "Content-Type": "application/json"
+}
+
+def log_message(filename, message):
+    os.makedirs(BASE_FOLDER, exist_ok=True)
+    path = os.path.join(BASE_FOLDER, filename)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(message + "\n")
+
+def get_all_site_records():
+    site_records = []
+    skip = 0
+    page_size = 1000
+    url = f"{API_BASE_URL}/records/query"
+    while True:
+        payload = {
+            "from": PARENT_TABLE_ID,
+            "select": [RECORD_ID_FIELD_ID, SITE_FIELD_ID_PARENT],
+            "options": {"skip": skip, "top": page_size}
+        }
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=30,
+            )
+        except Exception as e:
+            log_message("global_errors.log", f"Parent query error at skip={skip}: {e}")
+            break
+        if response.status_code != 200:
+            log_message("global_errors.log",
+                        f"Parent query HTTP {response.status_code} at skip={skip}: {response.text[:200]}")
+            break
+        try:
+            records = response.json().get("data", [])
+        except Exception as e:
+            log_message("global_errors.log", f"Parent JSON error at skip={skip}: {e}")
+            break
+        if not records:
+            break
+        for record in records:
+            site_number = record.get(str(SITE_FIELD_ID_PARENT), {}).get("value")
+            record_id = record.get(str(RECORD_ID_FIELD_ID), {}).get("value")
+            if site_number and record_id:
+                site_records.append((site_number, record_id))
+        skip += page_size
+    return site_records
+
+def get_child_records_for_site(site_number):
+    select_fields = [RECORD_ID_FIELD_ID, SITE_FIELD_ID_CHILD, SUBMISSION_TYPE_FIELD_ID] + ATTACHMENT_FIELD_IDS
+    all_records = []
+    skip = 0
+    page_size = 1000
+    url = f"{API_BASE_URL}/records/query"
+    while True:
+        payload = {
+            "from": CHILD_TABLE_ID,
+            "select": select_fields,
+            "where": f"{{{SITE_FIELD_ID_CHILD}.EX.'{site_number}'}}",
+            "options": {"skip": skip, "top": page_size}
+        }
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=30,
+            )
+        except Exception as e:
+            log_message("global_errors.log",
+                        f"Child query error for site {site_number} at skip={skip}: {e}")
+            break
+        if response.status_code != 200:
+            log_message(
+                "global_errors.log",
+                f"Child query HTTP {response.status_code} for site {site_number} at skip={skip}: {response.text[:200]}"
+            )
+            break
+        try:
+            records = response.json().get("data", [])
+        except Exception as e:
+            log_message("global_errors.log",
+                        f"Child JSON error for site {site_number} at skip={skip}: {e}")
+            break
+        if not records:
+            break
+        all_records.extend(records)
+        skip += page_size
+    return all_records
+
+def maybe_decode_base64(content: bytes) -> bytes:
+    try:
+        ascii_text = content.decode("ascii")
+    except:
+        return content
+    b64_candidate = re.sub(r"\s+", "", ascii_text)
+    if b64_candidate.startswith("/9j/") and re.fullmatch(r"[A-Za-z0-9+/=]+", b64_candidate):
+        try:
+            return base64.b64decode(b64_candidate, validate=True)
+        except:
+            return content
+    return content
+
+def download_attachments_for_site(site_number):
+    records = get_child_records_for_site(site_number)
+    os.makedirs(BASE_FOLDER, exist_ok=True)
+    for record in records:
+        record_id = record.get(str(RECORD_ID_FIELD_ID), {}).get("value")
+        child_site_number = record.get(str(SITE_FIELD_ID_CHILD), {}).get("value")
+        submission_type = record.get(str(SUBMISSION_TYPE_FIELD_ID), {}).get("value")
+        if child_site_number != site_number:
+            log_message("skipped.log",
+                        f"Skipped record {record_id}: Site mismatch ({child_site_number} != {site_number})")
+            continue
+        if not submission_type:
+            log_message("skipped.log",
+                        f"Skipped record {record_id}: Missing submission type")
+            continue
+        for fid in ATTACHMENT_FIELD_IDS:
+            file_data = record.get(str(fid), {}).get("value", {})
+            versions = file_data.get("versions", [])
+            if not versions:
+                continue
+            version = versions[0]
+            version_number = version.get("versionNumber")
+            original_filename = version.get("fileName")
+            if not original_filename or not version_number:
+                log_message("skipped.log",
+                            f"Skipped record {record_id}: Invalid attachment metadata in field {fid}")
+                continue
+            safe_name_part = f"site_{site_number}_field_{fid}"
+            raw_filename = f"{safe_name_part}_{original_filename}"
+            file_path = os.path.join(BASE_FOLDER, raw_filename)
+            if os.path.exists(file_path):
+                log_message("skipped.log",
+                            f"Skipped existing file {file_path}")
+                continue
+            file_url = f"{API_BASE_URL}/files/{CHILD_TABLE_ID}/{record_id}/{fid}/{version_number}"
+            try:
+                file_response = requests.get(file_url, headers=headers, timeout=60)
+            except Exception as e:
+                log_message("skipped.log",
+                            f"Request error for {original_filename} (record {record_id}, field {fid}): {e}")
+                continue
+            if file_response.status_code != 200 or len(file_response.content) == 0:
+                log_message(
+                    "skipped.log",
+                    f"Failed file {original_filename} (record {record_id}, field {fid}) HTTP {file_response.status_code}"
+                )
+                continue
+            content_to_save = maybe_decode_base64(file_response.content)
+            try:
+                with open(file_path, "wb") as f:
+                    f.write(content_to_save)
+            except Exception as e:
+                log_message("skipped.log",
+                            f"Write error for {file_path}: {e}")
+                continue
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    root.withdraw()
+
+    chosen = fd.askdirectory(title="Select Destination Folder for Downloads")
+    if not chosen:
+        sys.exit(0)
+
+    BASE_FOLDER = chosen
+
+    all_site_records = get_all_site_records()
+    site_records_to_process = list(all_site_records)
+
+    progress = tk.Toplevel()
+    progress.title("Downloading Attachments")
+
+    bar = ttk.Progressbar(progress, length=400, mode="determinate")
+    bar.grid(row=0, column=0, padx=20, pady=10)
+
+    label = tk.Label(progress, text="Starting...")
+    label.grid(row=1, column=0, pady=5)
+
+    progress.update()
+
+    total = len(site_records_to_process)
+    done = 0
+    bar["maximum"] = max(total, 1)
+
+    for site_number, record_id in site_records_to_process:
+        label.config(text=f"Processing site {site_number} ({done+1}/{total})")
+        progress.update_idletasks()
+        try:
+            download_attachments_for_site(site_number)
+        except Exception as e:
+            log_message("global_errors.log",
+                        f"Unhandled error for site {site_number}: {e}")
+        done += 1
+        bar["value"] = done
+        progress.update()
+        time.sleep(0.2)
+
+    label.config(text="Completed")
+    progress.update()
+    progress.after(1500, progress.destroy)
+
+    print("Completed.")
